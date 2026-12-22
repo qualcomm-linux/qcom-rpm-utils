@@ -1,0 +1,184 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+# =============================================================================
+# Reusable RPM promote workflow
+# =============================================================================
+# Called by pkg-rpm-* packaging repos to promote the package to a new upstream
+# version. Given an upstream tag and the packaging branch, it rewrites the
+# dist-git packaging (`.spec` Version/Release/%changelog + the `sources`
+# checksum) and opens a pull request via the qcom-rpm-service-bot GitHub App.
+#
+# The new upstream tarball is fetched from the spec's own `Source0:` URL,
+# re-expanded at the new version (the same URL resolve-sources.sh uses on a
+# cache miss), so `Source0:` must be parameterized by `%{version}`. The opened
+# PR is then validated by the repo's build-on-pr workflow.
+#
+# Required org/repo configuration (qcom-rpm-service-bot GitHub App):
+#   vars.RPM_PKG_BOT_CI_APP_ID       - App ID (Actions variable).
+#   secrets.RPM_PKG_BOT_CI_PRIVATE_KEY - App private key.
+#   vars.RPM_PKG_BOT_CI_NAME         - Commit author name.
+#   vars.RPM_PKG_BOT_CI_EMAIL        - Commit author email.
+# =============================================================================
+name: Reusable RPM Promote
+
+on:
+  workflow_call:
+    inputs:
+      qcom-rpm-utils-ref:
+        description: "Git ref of qcom-rpm-utils to pin the promote tooling to"
+        type: string
+        required: false
+        default: main
+      branch:
+        description: "Packaging branch to promote (e.g. c10s)"
+        type: string
+        required: true
+      upstream-tag:
+        description: "Upstream tag to promote to, e.g. v1.3.0 or 1.3.0"
+        type: string
+        required: true
+    secrets:
+      RPM_PKG_BOT_CI_PRIVATE_KEY:
+        description: "qcom-rpm-service-bot GitHub App private key"
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  promote:
+    name: Promote
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RPM_PKG_BOT_CI_APP_ID }}
+          private-key: ${{ secrets.RPM_PKG_BOT_CI_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          owner: qualcomm-linux # zizmor: ignore[github-app]
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Install rpm tooling
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq --no-install-recommends rpm
+
+      - name: Checkout promote tooling (qcom-rpm-utils)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: qualcomm-linux/qcom-rpm-utils
+          ref: ${{ inputs.qcom-rpm-utils-ref }}
+          path: qcom-rpm-utils
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+
+      - name: Checkout package repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: pkg
+          ref: ${{ inputs.branch }}
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Locate spec file
+        id: spec
+        working-directory: pkg
+        run: |
+          set -euo pipefail
+          mapfile -t specs < <(find . -maxdepth 1 -name '*.spec' -type f | sort)
+          if [[ "${#specs[@]}" -eq 0 ]]; then
+            echo "::error::No '*.spec' file found at the repo root." >&2
+            exit 1
+          fi
+          if [[ "${#specs[@]}" -gt 1 ]]; then
+            echo "::error::Multiple spec files found (${specs[*]}). One package per repo." >&2
+            exit 1
+          fi
+          echo "spec=${specs[0]}" >> "$GITHUB_OUTPUT"
+          echo "Using spec: ${specs[0]}"
+
+      - name: Promote packaging to the upstream tag
+        id: promote
+        working-directory: pkg
+        env:
+          SPEC_FILE: ${{ steps.spec.outputs.spec }}
+          UPSTREAM_TAG: ${{ inputs.upstream-tag }}
+          BOT_NAME: ${{ vars.RPM_PKG_BOT_CI_NAME }}
+          BOT_EMAIL: ${{ vars.RPM_PKG_BOT_CI_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f sources ]]; then
+            echo "::error::No 'sources' file found at the repo root." >&2
+            exit 1
+          fi
+          bash ../qcom-rpm-utils/scripts/promote-rpm.sh \
+            --spec "${SPEC_FILE}" \
+            --sources sources \
+            --upstream-tag "${UPSTREAM_TAG}" \
+            --changelog-name "${BOT_NAME}" \
+            --changelog-email "${BOT_EMAIL}"
+
+      - name: Open promotion PR
+        working-directory: pkg
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOT_NAME: ${{ vars.RPM_PKG_BOT_CI_NAME }}
+          BOT_EMAIL: ${{ vars.RPM_PKG_BOT_CI_EMAIL }}
+          BASE_BRANCH: ${{ inputs.branch }}
+          UPSTREAM_TAG: ${{ inputs.upstream-tag }}
+          PKG_NAME: ${{ steps.promote.outputs.pkg-name }}
+          NEW_VERSION: ${{ steps.promote.outputs.version }}
+          PREV_VERSION: ${{ steps.promote.outputs.previous-version }}
+        run: |
+          set -euo pipefail
+
+          promotion_branch="promote/${PKG_NAME}-${NEW_VERSION}"
+          if ! git check-ref-format "refs/heads/${promotion_branch}"; then
+            echo "::error::Computed promotion branch '${promotion_branch}' is not a valid git ref." >&2
+            exit 1
+          fi
+
+          # Refuse to clobber an in-flight promotion for the same version.
+          if git ls-remote --exit-code --heads origin "${promotion_branch}" >/dev/null 2>&1; then
+            echo "::error::Branch '${promotion_branch}' already exists on the remote." >&2
+            echo "::error::Merge or delete the existing promotion before retrying." >&2
+            exit 1
+          fi
+          open_pr="$(gh pr list --state open --head "${promotion_branch}" --json number --jq '.[0].number' 2>/dev/null || true)"
+          if [[ -n "${open_pr}" ]]; then
+            echo "::error::An open promotion PR (#${open_pr}) already exists for '${promotion_branch}'." >&2
+            exit 1
+          fi
+
+          git config user.name "${BOT_NAME}"
+          git config user.email "${BOT_EMAIL}"
+          git checkout -b "${promotion_branch}"
+          git add -A .
+
+          commit_msg="chore: promote ${PKG_NAME} to ${NEW_VERSION}"
+          git commit -s -m "${commit_msg}"
+          git push origin "${promotion_branch}"
+
+          body="$(cat <<EOF
+          Promote **${PKG_NAME}** \`${PREV_VERSION}\` → \`${NEW_VERSION}\` (upstream tag \`${UPSTREAM_TAG}\`).
+
+          This PR was opened by the promote workflow and updates:
+          - \`${PKG_NAME}.spec\`: \`Version\`, reset \`Release\`, new \`%changelog\` entry.
+          - \`sources\`: refreshed SHA512 for every version-dependent source.
+
+          The build-on-pr workflow will validate that the package still builds at the new version.
+          EOF
+          )"
+
+          gh pr create \
+            --base "${BASE_BRANCH}" \
+            --head "${promotion_branch}" \
+            --title "${commit_msg}" \
+            --body "${body}"

@@ -21,9 +21,11 @@ release, published) RPMs.
 | [`scripts/build-in-container.sh`](../scripts/build-in-container.sh) | The per-package build that runs *inside* the container: `dnf builddep` + `rpmbuild -ba`. |
 | [`docker/Dockerfile.rpm-builder`](../docker/Dockerfile.rpm-builder) | The `rpm-builder` toolchain image, published to GHCR by [`publish-rpm-builder.yml`](../.github/workflows/publish-rpm-builder.yml). |
 | [`scripts/resolve-sources.sh`](../scripts/resolve-sources.sh) | dist-git `sources` resolver: cache lookup → upstream fallback → checksum verify → cache-back. |
+| [`scripts/promote-rpm.sh`](../scripts/promote-rpm.sh) | Promote to a new upstream version: bump the spec, refresh the `sources` checksum from the spec's own `Source0:`. |
 | [`.github/actions/rpm-artifactory-upload`](../.github/actions/rpm-artifactory-upload/action.yml) | Composite action that uploads RPMs (and source tarballs) to JFrog Artifactory. |
 | [`.github/workflows/pkg-build-reusable-workflow.yml`](../.github/workflows/pkg-build-reusable-workflow.yml) | `workflow_call` build workflow. |
 | [`.github/workflows/pkg-release-reusable-workflow.yml`](../.github/workflows/pkg-release-reusable-workflow.yml) | `workflow_call` release (build + publish) workflow. |
+| [`.github/workflows/pkg-promote-reusable-workflow.yml`](../.github/workflows/pkg-promote-reusable-workflow.yml) | `workflow_call` promote workflow: bump to a new upstream version and open a PR. |
 
 ## The `sources` / lookaside cache model
 
@@ -178,6 +180,66 @@ jobs:
 All four secrets are forwarded unconditionally; the composite action selects the
 pair for `publish-target` in shell.
 
+## `pkg-promote-reusable-workflow.yml`
+
+Promote the package to a new upstream version and open a pull request. Manually
+dispatched (`workflow_dispatch`) via the thin
+[`pkg-promote.yml`](../.github/pkg-rpm-workflows/c10s/pkg-promote.yml) caller,
+which the **Workflows Sync** workflow distributes to each `pkg-rpm-*` repo's
+`c10s` branch.
+
+Given an `upstream-tag` and the packaging `branch`, it:
+
+1. Bumps `Version:` to the normalized tag and resets `Release:` to `1`
+   (keeping any vendor/dist suffix, e.g. `.qli%{?dist}`), and prepends a
+   `%changelog` entry authored by the bot.
+2. Fetches the new tarball from the spec's own `Source0:` URL **re-expanded at
+   the new version** — the same URL `resolve-sources.sh` uses on a cache miss —
+   verifies it is downloadable, and rewrites the matching `sources` line with
+   the fresh SHA512.
+3. Opens a PR (branch `promote/<pkg>-<version>`) via the **qcom-rpm-service-bot**
+   GitHub App. The repo's `build-on-pr` then validates the bumped spec builds.
+
+Because the source URL is read from the spec, **`Source0:` must be
+parameterized by `%{version}`** (GitHub archive or qartifactory both work). No
+per-repo source-URL variable is needed. It refuses equal or downgrade
+promotions, and refuses to clobber an in-flight promotion branch/PR for the
+same version.
+
+**Key inputs:** `qcom-rpm-utils-ref`, `branch` (e.g. `c10s`), `upstream-tag`.
+**Secrets:** `RPM_PKG_BOT_CI_PRIVATE_KEY` (required). The upstream source is
+assumed to be a **public** URL, so no source-fetch token is needed.
+
+Caller example:
+
+The caller takes only `upstream-tag`; the branch to promote is the ref the user
+dispatches the workflow on (`github.ref_name`), so there is no separate branch
+input to get wrong.
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      upstream-tag:
+        description: "Upstream tag to promote to, e.g. v1.3.0"
+        type: string
+        required: true
+
+jobs:
+  promote:
+    uses: qualcomm-linux/qcom-rpm-utils/.github/workflows/pkg-promote-reusable-workflow.yml@main
+    with:
+      qcom-rpm-utils-ref: main
+      branch: ${{ github.ref_name }}
+      upstream-tag: ${{ inputs.upstream-tag }}
+    secrets:
+      RPM_PKG_BOT_CI_PRIVATE_KEY: ${{ secrets.RPM_PKG_BOT_CI_PRIVATE_KEY }}
+```
+
+> **Note:** both the promote fetch and the PR's `build-on-pr` run resolve the
+> new tarball from the `Source0:` URL with no secrets, so the upstream source
+> must be a **public** URL.
+
 ## Authentication
 
 Publishing needs Artifactory credentials.
@@ -204,6 +266,9 @@ overwrite guard has to be able to query what is already published.
 | `PROD_ARTIFACTORY_ACCESS_TOKEN` | Actions **secret** | Prod access token. Only needed by repos that publish to prod. |
 | `PROD_QSC_API_KEY` | Actions **secret** | Prod QSC API key; takes precedence over `PROD_ARTIFACTORY_ACCESS_TOKEN` when set. |
 | `pkg-release-approval` | Environment | Approval gate for **prod** publishes only. Add required reviewers, or the gate is a no-op. Staging needs no environment. |
+| `RPM_PKG_BOT_CI_APP_ID` | Actions **variable** | qcom-rpm-service-bot GitHub App ID (promote PRs). Org-level. |
+| `RPM_PKG_BOT_CI_PRIVATE_KEY` | Actions **secret** | qcom-rpm-service-bot private key (promote PRs). Org-level. |
+| `RPM_PKG_BOT_CI_NAME` / `RPM_PKG_BOT_CI_EMAIL` | Actions **variables** | Commit/changelog author identity for promote PRs. Org-level. |
 
 
 Each target repo also needs `yumRootDepth: 4` on the Artifactory side.

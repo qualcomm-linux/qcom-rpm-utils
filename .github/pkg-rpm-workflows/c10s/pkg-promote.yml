@@ -1,0 +1,39 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: BSD-3-Clause
+# =============================================================================
+# Promote
+# =============================================================================
+# Manually-triggered workflow that promotes this package to a new upstream
+# version: it rewrites the `.spec` (Version/Release/%changelog) and the
+# `sources` checksum, then opens a pull request via the qcom-rpm-service-bot.
+#
+# The new upstream tarball is fetched from the spec's own `Source0:` URL
+# re-expanded at the new version, so `Source0:` must be parameterized by
+# `%{version}`. The opened PR is validated by the build-on-pr workflow.
+#
+# All logic lives in the shared reusable workflow
+# qualcomm-linux/qcom-rpm-utils/.github/workflows/pkg-promote-reusable-workflow.yml.
+# =============================================================================
+name: Promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream-tag:
+        description: "Upstream tag to promote to, e.g. v1.3.0 or 1.3.0"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  promote:
+    uses: qualcomm-linux/qcom-rpm-utils/.github/workflows/pkg-promote-reusable-workflow.yml@main
+    with:
+      qcom-rpm-utils-ref: main
+      branch: ${{ github.ref_name }}
+      upstream-tag: ${{ inputs.upstream-tag }}
+    secrets:
+      RPM_PKG_BOT_CI_PRIVATE_KEY: ${{ secrets.RPM_PKG_BOT_CI_PRIVATE_KEY }}
